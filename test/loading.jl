@@ -3251,3 +3251,79 @@ end
         @test !occursin("WARNING", String(take!(err)))
     end
 end
+
+@testset "JULIA_SCRIPT_CACHE" begin
+    mkdepottempdir() do depot
+        dir = mktempdir()
+        write(joinpath(dir, "Project.toml"), """
+            [deps]
+            Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+            """)
+        script = joinpath(dir, "script.jl")
+        write(script, """
+            push!(Base.package_callbacks, p -> startswith(p.name, "ScriptCache_") && println("callback"))
+            using Printf: @sprintf
+            f(x) = x + 1
+            println(@sprintf("%5.1f", Float16(2.5)), " ", reduce(+, (Int8(1), Int16(2), f(Int32(3)))))
+            print(any(p -> startswith(p.name, "ScriptCache_"), keys(Base.loaded_modules)))
+            """)
+        sep = Sys.iswindows() ? ';' : ':'
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $script`,
+                     "JULIA_DEPOT_PATH" => depot * sep, "JULIA_SCRIPT_CACHE" => "1")
+        compiled = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)")
+        images() = filter(f -> startswith(f, "ScriptCache_") && endswith(f, ".ji"), readdir(compiled))
+        # no cache without compiled modules
+        nocompiled = addenv(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=no --project=$dir $script`,
+                            "JULIA_DEPOT_PATH" => depot * sep)
+        @test readchomp(nocompiled) == "  2.5 7\nfalse"
+        @test !isdir(compiled)
+        err = IOBuffer()
+        @test readchomp(pipeline(cmd; stderr = err)) == "  2.5 7\nfalse"
+        @test occursin("Saving the code this script compiled", String(take!(err)))
+        @test length(images()) == 1
+        image = only(images())
+        stem = chopsuffix(image, ".ji")
+        @test isfile(Base.ocachefile_from_cachefile(joinpath(compiled, image)))
+        # its source stays with it, so that it is not taken for the image of a removed package
+        @test isfile(joinpath(compiled, stem * ".jl"))
+        @test !isfile(joinpath(compiled, stem * ".log"))
+        @test Base.ScriptCache.image_packages(String(stem), joinpath(compiled, image)) ==
+              [Base.PkgId(Base.UUID("de0858da-6303-5e67-8744-51eddeeeb8d7"), "Printf")]
+        # later runs load the image, which is on by default, and give the same output
+        @test readchomp(cmd) == "  2.5 7\ntrue"
+        @test readchomp(addenv(cmd, "JULIA_SCRIPT_CACHE" => nothing)) == "  2.5 7\ntrue"
+        @test readchomp(addenv(cmd, "JULIA_SCRIPT_CACHE" => "0")) == "  2.5 7\nfalse"
+        # an image that fails to load is built again
+        write(Base.ocachefile_from_cachefile(joinpath(compiled, image)), "not an image")
+        @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test readchomp(cmd) == "  2.5 7\ntrue"
+        # a run that fails saves nothing
+        write(script, read(script, String) * "\nexit(1)\n")
+        @test !success(cmd)
+        @test length(images()) == 1
+        # an edited script starts a new cache
+        write(script, replace(read(script, String), "exit(1)" => "# edited"))
+        @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test length(images()) == 2
+    end
+    # pruning keeps the most recently used caches, with all their files
+    mktempdir() do root
+        for f in ("ScriptCache_a.ji", "ScriptCache_a.dylib", "ScriptCache_b.failed", "Other.ji")
+            touch(joinpath(root, f))
+        end
+        sleep(1.1) # coarse file times on some file systems
+        touch(joinpath(root, "ScriptCache_c.ji"))
+        touch(joinpath(root, "ScriptCache_c.dylib"))
+        Base.ScriptCache.prune(root, 1)
+        @test sort(readdir(root)) == ["Other.ji", "ScriptCache_c.dylib", "ScriptCache_c.ji"]
+    end
+    # the signatures written to an image evaluate back to the same types
+    for T in (Tuple{typeof(+), Int, Vector{Float64}}, Tuple{}, Union{}, Union{Int,Nothing},
+              Vector{<:Integer}, Tuple{Vararg{Int}}, NTuple{3,Int8}, Type{Int}, Base.RefValue{Some{Int}},
+              Val{Int8(3)}, Val{1.0f0}, Val{1.5}, Val{'c'}, Val{true}, Val{:a}, Val{nothing},
+              Val{(1, :b)}, Val{Some(2)}, Val{Base.Iterators}, Tuple{typeof(Base.Iterators.map), Int})
+        @test Core.eval(Module(), Base.ScriptCache.type_expr(T)) === T
+    end
+    @test Base.ScriptCache.involves_main(Val{Main})
+    @test !Base.ScriptCache.involves_main(Tuple{typeof(+), Int})
+end

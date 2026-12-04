@@ -210,6 +210,33 @@ start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file kee
 after entries are removed; `Base.Experimental.prune_objcache` removes the entries not used
 recently and writes a smaller copy of the file, for example to save between CI jobs.
 
+### [`JULIA_SCRIPT_CACHE`](@id JULIA_SCRIPT_CACHE)
+
+When Julia runs a script (`julia script.jl`), it saves the code that the run compiled, so that
+later runs of the same script start faster. Setting `JULIA_SCRIPT_CACHE` to `0` disables this.
+
+Before the first run exits, Julia builds a package image of the specializations the run compiled
+that no loaded package image already holds, and prints a message to `stderr` while it does, so
+that run takes longer to exit. Only a run that exits successfully is saved. When several runs of
+the script exit at the same time, for example the processes of an MPI job, only one of them
+builds the image. Later runs load the image once the script has loaded the packages of the
+active project that the first run loaded. Code that involves the script's own functions or
+types (anything defined in `Main`) is not saved.
+
+The image holds what the run that saved it compiled. Later runs that take other paths through
+the script, for example because of different `ARGS`, compile the rest as usual. A new image is
+built when the contents of the script change, when the active project, the Julia build or the
+code generation options change, or when the image no longer loads, for example after a package
+is updated. If building the image fails, it is not tried again until one of these changes.
+
+The image is stored with other package images, as `compiled/v<major>.<minor>/ScriptCache_<hash>`
+in the first depot of [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH), along with its source and,
+after a failed build, the build's log. Up to 32 images are kept, and the least recently used are
+removed first.
+
+The cache is not used with `--compiled-modules=no`, `--compiled-modules=existing`,
+`--compiled-modules=strict` or `--pkgimages=no`, or in processes that generate an image.
+
 ### [`JULIA_VERBOSE_LINKING`](@id JULIA_VERBOSE_LINKING)
 
 If set to true, linker commands will be displayed during precompilation.
