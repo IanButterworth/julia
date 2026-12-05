@@ -1,13 +1,13 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 # A cache of the code a script compiles, disabled by `JULIA_SCRIPT_CACHE=0`.
-# Before the first run of a script exits, it records the specializations it compiled and
-# builds a package image of them. Later runs load that image as soon as the packages the
-# script loaded are loaded, so the script's calls into them need no compilation.
+# While the first run of a script runs, a precompile process loads the packages it loads and
+# compiles what it compiles, then writes an image of that code. Later runs load the image as
+# soon as the packages the script loaded are loaded, so their calls need no compilation.
 module ScriptCache
 
-using ..Base: PkgId, loaded_modules, package_callbacks, specializations, visit,
-    OLDEST_EDITION, PkgLoadSpec, compilecache, _tryrequire_from_serialized, uniontypes
+using ..Base: PkgId, loaded_modules, package_callbacks, OLDEST_EDITION, PkgLoadSpec,
+    compilecache, _tryrequire_from_serialized
 
 const MAX_CACHES = 32
 
@@ -17,15 +17,22 @@ enabled() = !(lowercase(get(ENV, "JULIA_SCRIPT_CACHE", "")) in ("0", "false", "n
 
 struct Entry
     name::String
-    script::String
     triggers::Vector{PkgId}
     cachefile::String
 end
 
-const pending = Ref{Union{Nothing,Entry}}(nothing)
-const loaded = Ref(false)
+mutable struct Build
+    const stem::String
+    const task::Task
+    const signals::Channel{Int32}
+    const input::Base.PipeEndpoint
+    const claim::Base.Filesystem.File
+end
 
-# Any change to the script, the environment, Julia or the code generation options starts a new cache.
+const pending = Ref{Union{Nothing,Entry}}(nothing)
+const building = Ref{Union{Nothing,Build}}(nothing)
+
+# Any change to the script, the active project, Julia or the code generation options starts a new cache.
 function cache_name(script::String)
     h = hash(abspath(script))
     h = hash(read(script, String), h)
@@ -38,21 +45,25 @@ end
 
 # The image goes where the image of a package without a UUID goes, in the first depot.
 cachefile(name::String) = joinpath(Base.DEPOT_PATH[1], Base.cache_file_entry(PkgId(name))...) * ".ji"
-# the log of a build that is running, or that failed
-logfile(cachefile::String) = chopsuffix(cachefile, ".ji") * ".log"
+stem(cachefile::String) = String(chopsuffix(cachefile, ".ji"))
 
 # Called before the script runs. Any problem with the cache means the script runs without it.
 function start(script::String)
     try
         name = cache_name(script)
         file = cachefile(name)
-        if isfile(file) && isfile(Base.ocachefile_from_cachefile(file))
-            pending[] = Entry(name, script, image_packages(name, file), file)
+        if isfile(file)
+            triggers = try
+                image_packages(name, file)
+            catch
+                rm(file; force = true)
+                return
+            end
+            pending[] = Entry(name, triggers, file)
             push!(package_callbacks, on_package_loaded)
             try_load()
-        elseif !isfile(logfile(file))
-            # a build that failed is not tried again until something in the cache key changes
-            atexit(code -> code == 0 && record(name, false))
+        elseif !isfile(stem(file) * ".failed") # a failed build is not tried again
+            begin_build(name)
         end
     catch err
         @debug "script cache: not used" exception = err
@@ -66,213 +77,144 @@ function image_packages(name::String, file::String)
     return PkgId[dep for (mod, dep) in requires if mod.name == name]
 end
 
-on_package_loaded(::PkgId) = try_load()
+function on_package_loaded(pkg::PkgId)
+    try_load()
+    building[] === nothing || send("import $(pkg.name)\n")
+    nothing
+end
+
+# queued after the statements the runtime sends, without waiting for the process to read them
+send(s::String) = ccall(:jl_write_precompile_statement_stream, Cvoid, (Ptr{UInt8}, Csize_t), s, sizeof(s))
 
 function try_load()
-    entry = pending[]
-    (entry === nothing || loaded[]) && return
-    all(p -> haskey(loaded_modules, p), entry.triggers) || return
-    loaded[] = true
-    try
-        # in the same world as `require`, so that loaded packages can't invalidate the loading code
-        world = Base._require_world_age[]
-        world == typemax(UInt) && (world = Base.get_world_counter())
-        # without running package callbacks, which would treat the image as a package
-        @lock Base.require_lock begin
-            m = Base.invoke_in_world(world, _tryrequire_from_serialized, PkgId(entry.name), entry.cachefile,
-                                     Base.ocachefile_from_cachefile(entry.cachefile))
-            m isa Module || throw(m)
-        end
-        # marks the cache as recently used, for pruning
-        touch(entry.cachefile)
-    catch err
-        # the image no longer matches the loaded packages, so record this run instead
-        @debug "script cache: image not loaded" exception = err
+    pending[] === nothing && return
+    loaded = @lock Base.require_lock begin
+        entry = pending[]
+        (entry === nothing || !all(p -> haskey(loaded_modules, p), entry.triggers)) && return
+        pending[] = nothing
+        file = entry.cachefile
         try
-            atexit(code -> code == 0 && record(entry.name, true))
+            # in the world of `require`, so that loaded packages can't invalidate the loading code
+            world = Base._require_world_age[]
+            world == typemax(UInt) && (world = Base.get_world_counter())
+            # this loader runs no package callbacks, which would treat the image as a package
+            m = Base.invoke_in_world(world, _tryrequire_from_serialized, PkgId(entry.name), file,
+                                     Base.ocachefile_from_cachefile(file))
+            m isa Module || throw(m)
+            file
+        catch err
+            @debug "script cache: image not loaded" exception = err
+            # so that the next run builds it again
+            try
+                rm(file; force = true)
+            catch
+            end
+            nothing
+        end
+    end
+    if loaded !== nothing
+        # marks the cache as recently used, for pruning
+        try
+            touch(loaded)
         catch
         end
     end
     nothing
 end
 
-# The packages in the active project that the script loaded. Their dependencies load with them.
-function script_packages()
-    pkgs = PkgId[]
-    project = Base.active_project()
-    (project === nothing || !isfile(project)) && return pkgs
-    deps = get(Base.parsed_toml(project), "deps", nothing)
-    deps isa AbstractDict || return pkgs
-    for (name, uuid) in deps
-        pkg = PkgId(Base.UUID(uuid::String), name)
-        haskey(loaded_modules, pkg) && !Base.in_sysimage(pkg) && push!(pkgs, pkg)
+# Starts the precompile process that replays this run.
+function begin_build(name::String)
+    file = cachefile(name)
+    dir = dirname(file)
+    mkpath(dir)
+    prune(dir, MAX_CACHES - 1)
+    # only one of the runs that start at the same time builds, and none in a read-only depot
+    claim = lock_claim(stem(file) * ".lock")
+    claim === nothing && return
+    if isfile(file) # another run built it meanwhile
+        Base.release_cachefile_lock(claim)
+        return
     end
-    return pkgs
-end
-
-# Does the type mention anything defined in Main? Such code cannot be saved in an image.
-function involves_main(@nospecialize(T), depth::Int = 0)
-    depth > 32 && return true
-    if T isa DataType
-        Base.moduleroot(T.name.module) === Main && return true
-        for p in T.parameters
-            involves_main(p, depth + 1) && return true
+    # kept with the image, so that it is not taken for the image of a removed package
+    src = stem(file) * ".jl"
+    write(src, source(name))
+    input = Base.PipeEndpoint()
+    signals = Channel{Int32}(Inf)
+    pid = Channel{Int32}(1)
+    task = @async try
+        io = open(stem(file) * ".log", "w")
+        try
+            compilecache(PkgId(name), PkgLoadSpec(src, OLDEST_EDITION), io, io;
+                         signal_channel = signals, pid_channel = pid, extra_input = input) isa Tuple
+        finally
+            close(io)
         end
-        return false
-    elseif T isa Union
-        return involves_main(T.a, depth + 1) || involves_main(T.b, depth + 1)
-    elseif T isa UnionAll
-        return involves_main(T.var, depth + 1) || involves_main(T.body, depth + 1)
-    elseif T isa TypeVar
-        return involves_main(T.lb, depth + 1) || involves_main(T.ub, depth + 1)
-    elseif T isa Core.TypeofVararg
-        return isdefined(T, :T) && involves_main(T.T, depth + 1)
-    elseif T isa Symbol || T isa Module
-        return T === Main
-    else
-        return involves_main(typeof(T), depth + 1)
+    catch
+        false
+    finally
+        close(pid)
+        # stops sending to a process that has exited
+        ccall(:jl_set_precompile_statement_stream, Cvoid, (Ptr{Cvoid},), C_NULL)
     end
+    # waits for the process to exist, so that it starts even if the script never yields
+    started = try
+        take!(pid)
+        true
+    catch
+        false
+    end
+    if !started
+        fetch(task)
+        Base.release_cachefile_lock(claim)
+        return
+    end
+    building[] = Build(stem(file), task, signals, input, claim)
+    push!(package_callbacks, on_package_loaded)
+    ccall(:jl_set_precompile_statement_stream, Cvoid, (Ptr{Cvoid},), input.handle)
+    atexit(finish)
+    nothing
 end
 
-function qualified(m::Module, name::Symbol)
-    ex = nothing
-    for s in fullname(m)
-        ex = ex === nothing ? s : Expr(:., ex, QuoteNode(s))
-    end
-    return Expr(:., ex, QuoteNode(name))
+# Returns the claim file, locked, or `nothing` if another process holds it.
+function lock_claim(path::String)
+    isfile(path) || close(Base.Filesystem.open(path, Base.JL_O_WRONLY | Base.JL_O_CREAT, 0o644))
+    f = Base.open_and_trylock(path, Base.JL_O_RDWR, false)
+    return f isa Base.Filesystem.File ? f : nothing
 end
 
-bound(m::Module, name::Symbol, @nospecialize(x)) = isdefined(m, name) && getglobal(m, name) === x
-
-function exprs_of(@nospecialize(xs), ex::Expr)
-    for x in xs
-        e = type_expr(x)
-        e === nothing && return nothing
-        push!(ex.args, e)
-    end
-    return ex
-end
-
-# An expression that evaluates to `x` where every loaded package is bound by name, or
-# `nothing`. This is much faster than printing types with `show`, which matters at exit.
-function type_expr(@nospecialize(x))
-    if x isa Core.TypeEq
-        return exprs_of((x.T,), Expr(:curly, qualified(Core, :Type)))
-    elseif x isa Core.TypeEgal
-        return exprs_of((x.T,), Expr(:curly, qualified(Core, :TypeEgal)))
-    elseif x === Union{}
-        return Expr(:curly, qualified(Core, :Union))
-    elseif x isa DataType
-        if isdefined(x, :instance) && x.instance isa Function
-            f = x.instance
-            m, s = parentmodule(f), nameof(f)
-            bound(m, s, f) && return Expr(:call, :typeof, qualified(m, s))
-        end
-        tn = x.name
-        bound(tn.module, tn.name, tn.wrapper) || return nothing
-        head = qualified(tn.module, tn.name)
-        x === tn.wrapper && return head
-        return exprs_of(x.parameters, Expr(:curly, head))
-    elseif x isa Union
-        return exprs_of(uniontypes(x), Expr(:curly, qualified(Core, :Union)))
-    elseif x isa UnionAll
-        body = type_expr(x.body)
-        v = x.var
-        ub = v.ub === Any ? :Any : type_expr(v.ub)
-        lb = v.lb === Union{} ? nothing : type_expr(v.lb)
-        (body === nothing || ub === nothing || v.lb !== Union{} && lb === nothing) && return nothing
-        tv = lb === nothing ? Expr(:<:, v.name, ub) : Expr(:comparison, lb, :<:, v.name, :<:, ub)
-        return Expr(:where, body, tv)
-    elseif x isa TypeVar
-        return x.name
-    elseif x isa Core.TypeofVararg
-        args = isdefined(x, :N) ? (x.T, x.N) : isdefined(x, :T) ? (x.T,) : ()
-        return exprs_of(args, Expr(:curly, qualified(Core, :Vararg)))
-    elseif x isa Union{Int,Bool,Char,Float64}
-        return x # other number types are written by their bits, so a literal can't change type
-    elseif x === nothing
-        return :nothing
-    elseif x isa Symbol
-        return QuoteNode(x)
-    elseif x isa Module
-        p = parentmodule(x)
-        return p === x ? nameof(x) : qualified(p, nameof(x))
-    elseif x isa Tuple
-        return exprs_of(x, Expr(:tuple))
-    elseif isbits(x)
-        te = type_expr(typeof(x))
-        te === nothing && return nothing
-        if isprimitivetype(typeof(x))
-            n = sizeof(x)
-            U = n == 1 ? UInt8 : n == 2 ? UInt16 : n == 4 ? UInt32 : n == 8 ? UInt64 : n == 16 ? UInt128 : nothing
-            U === nothing && return nothing
-            return Expr(:call, qualified(Core.Intrinsics, :bitcast), te, Core.Intrinsics.bitcast(U, x))
-        end
-        # assumes the default constructor; a mismatch only costs that one signature
-        return exprs_of(ntuple(i -> getfield(x, i), nfields(x)), Expr(:call, te))
-    end
-    return nothing
-end
-
-function compiled_signatures()
-    sigs = Any[]
-    visit(Core.methodtable) do method
-        method isa Method || return
-        Base.moduleroot(method.module) === Main && return
-        for mi in specializations(method)
-            mi isa Core.MethodInstance || continue
-            isdefined(mi, :cache) || continue
-            ci = mi.cache
-            while true
-                if ci.owner === nothing && ci.invoke != C_NULL &&
-                        ccall(:jl_object_in_image, UInt8, (Any,), ci) == 0
-                    T = mi.specTypes
-                    # `precompile` crashes on a `UnionAll` signature (#62692)
-                    if T isa DataType && !Base.has_free_typevars(T) && !involves_main(T)
-                        push!(sigs, T)
-                    end
-                    break
-                end
-                isdefined(ci, :next) || break
-                ci = ci.next
-            end
-        end
-    end
-    return sigs
-end
-
-# Called at exit of a successful run that found no usable image. `replace` is set when the
-# image failed to load, and otherwise an image that another run built meanwhile is kept.
-function record(name::String, replace::Bool)
-    enabled() || return # the script may have turned it off
+# At exit, the build is committed if the run succeeded and is stopped otherwise.
+function finish(code::Integer)
+    b = building[]
+    b === nothing && return
+    building[] = nothing
     try
-        lines = String[]
-        for T in compiled_signatures()
-            ex = type_expr(T)
-            ex === nothing || push!(lines, string(ex))
+        # the build may have ended already, after the run compiled nothing new for a while
+        done = istaskdone(b.task)
+        # a run that compiled nothing has nothing to save
+        commit = code == 0 && !done && ccall(:jl_flush_precompile_statements, Csize_t, ()) > 0
+        if commit
+            @info "Saving the code this script compiled, so that later runs start faster. Set `JULIA_SCRIPT_CACHE=0` to turn this off."
+            send("commit\n")
         end
-        isempty(lines) && return
-        file = cachefile(name)
-        dir = dirname(file)
-        mkpath(dir)
-        prune(dir, MAX_CACHES - 1)
-        # only one of the runs that exit at the same time builds, and none in a read-only depot
-        log = logfile(file)
-        close(Base.Filesystem.open(log, Base.JL_O_WRONLY | Base.JL_O_CREAT | Base.JL_O_EXCL, 0o644))
-        if !replace && isfile(file)
+        ccall(:jl_set_precompile_statement_stream, Cvoid, (Ptr{Cvoid},), C_NULL)
+        commit || done || put!(b.signals, Base.SIGTERM)
+        # a build that hangs, for example in a package's `__init__`, must not hang the run
+        timer = Timer(commit ? 600 : 10) do _
+            isopen(b.signals) && put!(b.signals, Base.SIGKILL)
+        end
+        built = fetch(b.task)
+        close(timer)
+        close(b.input)
+        log = b.stem * ".log"
+        if built || !commit # a failed run is not a failed build
             rm(log; force = true)
-            return
+        else
+            mv(log, b.stem * ".failed"; force = true)
         end
-        @info "Saving the code this script compiled, so that later runs start faster. Set `JULIA_SCRIPT_CACHE=0` to turn this off."
-        # the source stays next to the image, as the source of a package image does
-        write(joinpath(dir, name * ".txt"), join(lines, '\n'))
-        src = joinpath(dir, name * ".jl")
-        write(src, source(name, script_packages()))
-        build = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$(something(Base.active_project(), "@."))
-                        -e "Base.ScriptCache.build($(repr(name)), $(repr(src)))"`, "JULIA_SCRIPT_CACHE" => "0")
-        open(io -> success(pipeline(build; stdout = io, stderr = io)), log, "w") && rm(log)
     catch err
-        @debug "script cache: recording failed" exception = err
+        @debug "script cache: saving failed" exception = err
+    finally
+        Base.release_cachefile_lock(b.claim)
     end
     nothing
 end
@@ -282,6 +224,7 @@ function prune(root::String, keep::Int)
     isdir(root) || return
     files = readdir(root)
     stems = unique!([split(f, '.')[1] for f in files if startswith(f, "ScriptCache_")])
+    filter!(stem -> !building_now(joinpath(root, stem * ".lock")), stems)
     length(stems) > keep || return
     used(stem) = maximum(mtime(joinpath(root, f)) for f in files if startswith(f, stem * "."))
     sort!(stems; by = used)
@@ -290,32 +233,78 @@ function prune(root::String, keep::Int)
     end
 end
 
-function source(name::String, triggers::Vector{PkgId})
-    io = IOBuffer()
-    println(io, "module ", name)
-    for p in triggers
-        println(io, "import ", p.name)
-    end
-    print(io, """
-        for (_, mod) in Base.loaded_modules
-            s = nameof(mod)
-            isdefined(@__MODULE__, s) || Core.eval(@__MODULE__, Expr(:const, Expr(:(=), s, mod)))
-        end
-        for line in eachline(joinpath(@__DIR__, $(repr(name * ".txt"))))
-            try
-                precompile(Core.eval(@__MODULE__, Meta.parse(line)))
-            catch
-            end
-        end
-        end
-        """)
-    return String(take!(io))
+function building_now(lock::String)
+    isfile(lock) || return false
+    f = Base.open_and_trylock(lock, Base.JL_O_RDWR, false)
+    f isa Base.Filesystem.File || return f === nothing
+    Base.release_cachefile_lock(f)
+    return false
 end
 
-# Runs in the process that builds the image.
-function build(name::String, src::String)
-    result = compilecache(PkgId(name), PkgLoadSpec(src, OLDEST_EDITION))
-    result isa Tuple || error("script cache: building $name failed")
+source(name::String) = """
+    module $name
+    Base.ScriptCache.replay(@__MODULE__)
+    end
+    """
+
+function replay_line(mod::Module, line::AbstractString)
+    try
+        ex = Meta.parse(line)
+        (ex isa Expr && ex.head === :call && ex.args[1] === :precompile && length(ex.args) == 2) || return true
+        T = Core.eval(mod, ex.args[2])
+        T isa Type && precompile(T)
+        return true
+    catch
+        return false
+    end
+end
+
+# Runs in the precompile process. It replays the packages the run loads and the signatures it
+# compiles, which the run sends as file descriptor 3, until the run commits, or until the run
+# has compiled nothing new for `JULIA_SCRIPT_CACHE_IDLE` seconds (60 by default, 0 for never).
+function replay(mod::Module)
+    @static if !Sys.iswindows()
+        # so that processes started from here don't keep the run's pipe open
+        @ccall fcntl(3::Cint, 2::Cint; 1::Cint)::Cint # F_SETFD, FD_CLOEXEC
+    end
+    input = open(Base.RawFD(3))
+    idle = something(tryparse(Float64, get(ENV, "JULIA_SCRIPT_CACHE_IDLE", "60")), 60.0)
+    idled = Ref(false)
+    timer = nothing
+    failed = String[]
+    committed = false
+    for line in eachline(input)
+        timer === nothing || close(timer)
+        if idle > 0
+            # a long-running script saves what it compiled so far, and stops sending
+            timer = Timer(idle) do _
+                idled[] = true
+                close(input)
+            end
+        end
+        if line == "commit"
+            committed = true
+            break
+        elseif startswith(line, "import ")
+            try
+                Core.eval(mod, Expr(:import, Expr(:., Symbol(line[8:end]))))
+            catch
+            end
+            for (_, m) in loaded_modules
+                s = nameof(m)
+                isdefined(mod, s) || Core.eval(mod, Expr(:const, Expr(:(=), s, m)))
+            end
+        else
+            replay_line(mod, line) || push!(failed, line)
+        end
+    end
+    timer === nothing || close(timer)
+    close(input)
+    committed || idled[] || error("script cache: the run did not finish")
+    # a signature can be compiled before the package that defines it finishes loading
+    for line in failed
+        replay_line(mod, line)
+    end
     nothing
 end
 

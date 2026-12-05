@@ -3293,18 +3293,31 @@ end
         @test readchomp(cmd) == "  2.5 7\ntrue"
         @test readchomp(addenv(cmd, "JULIA_SCRIPT_CACHE" => nothing)) == "  2.5 7\ntrue"
         @test readchomp(addenv(cmd, "JULIA_SCRIPT_CACHE" => "0")) == "  2.5 7\nfalse"
-        # an image that fails to load is built again
+        # an image that fails to load is built again by the next run
         write(Base.ocachefile_from_cachefile(joinpath(compiled, image)), "not an image")
         @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test isempty(images())
+        @test readchomp(cmd) == "  2.5 7\nfalse"
         @test readchomp(cmd) == "  2.5 7\ntrue"
-        # a run that fails saves nothing
+        # a run that fails saves nothing, and leaves no sign of a failed build
         write(script, read(script, String) * "\nexit(1)\n")
         @test !success(cmd)
         @test length(images()) == 1
+        @test !any(f -> endswith(f, ".log") || endswith(f, ".failed") || startswith(f, "jl_"), readdir(compiled))
         # an edited script starts a new cache
         write(script, replace(read(script, String), "exit(1)" => "# edited"))
         @test readchomp(cmd) == "  2.5 7\nfalse"
         @test length(images()) == 2
+        # a run that compiles nothing new for a while saves its image then, even if it later fails
+        write(script, read(script, String) * """
+            t = time()
+            while time() - t < 120 && length(filter(endswith(".ji"), readdir($(repr(compiled))))) < 3
+                sleep(0.1)
+            end
+            exit(1)
+            """)
+        @test !success(addenv(cmd, "JULIA_SCRIPT_CACHE_IDLE" => "1"))
+        @test length(images()) == 3
     end
     # pruning keeps the most recently used caches, with all their files
     mktempdir() do root
@@ -3317,13 +3330,4 @@ end
         Base.ScriptCache.prune(root, 1)
         @test sort(readdir(root)) == ["Other.ji", "ScriptCache_c.dylib", "ScriptCache_c.ji"]
     end
-    # the signatures written to an image evaluate back to the same types
-    for T in (Tuple{typeof(+), Int, Vector{Float64}}, Tuple{}, Union{}, Union{Int,Nothing},
-              Vector{<:Integer}, Tuple{Vararg{Int}}, NTuple{3,Int8}, Type{Int}, Base.RefValue{Some{Int}},
-              Val{Int8(3)}, Val{1.0f0}, Val{1.5}, Val{'c'}, Val{true}, Val{:a}, Val{nothing},
-              Val{(1, :b)}, Val{Some(2)}, Val{Base.Iterators}, Tuple{typeof(Base.Iterators.map), Int})
-        @test Core.eval(Module(), Base.ScriptCache.type_expr(T)) === T
-    end
-    @test Base.ScriptCache.involves_main(Val{Main})
-    @test !Base.ScriptCache.involves_main(Tuple{typeof(+), Int})
 end

@@ -48,7 +48,8 @@ precompile(Tuple{typeof(Base.unsafe_write), Base.GenericIOBuffer{Memory{UInt8}},
 precompile(Tuple{typeof(Base.ScriptCache.start), String})
 precompile(Tuple{typeof(Base.ScriptCache.on_package_loaded), Base.PkgId})
 precompile(Tuple{typeof(Base.ScriptCache.try_load)})
-precompile(Tuple{typeof(Base.ScriptCache.record), String, Bool})
+precompile(Tuple{typeof(Base.ScriptCache.finish), Int32})
+precompile(Tuple{typeof(Base.ScriptCache.replay), Module})
 
 # loading.jl - without these each precompile worker would precompile these because they're hit before pkgimages are loaded
 precompile(Base.__require, (Module, Symbol))
