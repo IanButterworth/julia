@@ -2206,7 +2206,7 @@ end
 # the runner, where the body type is known, return the signature of that body call for the
 # trim compiler to compile and verify. Return `nothing` for any other invoke.
 function threads_deferred_call_type(stmt::Expr, ci::CodeInfo, sptypes::Vector{VarState})
-    length(stmt.args) == 4 || return nothing
+    length(stmt.args) == 6 || return nothing
     edge = stmt.args[1]
     def = edge isa CodeInstance ? get_ci_mi(edge).def : edge isa MethodInstance ? edge.def : nothing
     def isa Method || return nothing

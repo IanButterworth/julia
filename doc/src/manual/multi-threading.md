@@ -45,18 +45,11 @@ Let's start Julia with 4 threads:
 $ julia --threads 4
 ```
 
-Let's verify there are 4 threads at our disposal.
+Let's verify that tasks we spawn can run on 4 threads.
 
 ```jldoctest; filter = r"[0-9]+"
-julia> Threads.nthreads()
+julia> Tasks.poolsize()
 4
-```
-
-But we are currently on the master thread. To check, we use the function [`Threads.threadid`](@ref)
-
-```jldoctest
-julia> Threads.threadid()
-1
 ```
 
 !!! note
@@ -93,16 +86,152 @@ worker threads or can be configured by either the `--gcthreads` command line arg
 
 For more details about garbage collection configuration and performance tuning, see [Memory Management and Garbage Collection](@ref man-memory-management).
 
+## [Parallel work with `Tasks`](@id man-tasks-module)
+
+Julia's unit of concurrent work is the [`Task`](@ref), not the thread. The runtime runs tasks
+on a pool of threads, and a task can move to another thread whenever it yields (see
+[Task Migration](@ref man-task-migration)). The [`Tasks`](@ref Base.Tasks) module holds the
+tools for working at that level. None of them expose which thread a task is running on, so
+code written with them keeps working however many threads Julia has.
+
+### Starting tasks and waiting for them
+
+[`Tasks.@spawn`](@ref Threads.@spawn) runs an expression in a new task. Wrap the code that
+starts tasks in a [`@sync`](@ref) block, which waits for every task that `@spawn` starts
+within it, and rethrows any of their errors in a [`CompositeException`](@ref):
+
+```julia
+@sync for i in eachindex(results)
+    Tasks.@spawn results[i] = compute(i)
+end
+```
+
+To use a task's result, [`fetch`](@ref) it. Fetching waits for the task to finish:
+
+```jldoctest
+julia> t = Tasks.@spawn sum(abs2, 1:100);
+
+julia> fetch(t)
+338350
+```
+
+[`Tasks.spawn`](@ref) is the function form of `@spawn`, which can also set the stack size.
+`@sync` only sees the `@spawn` calls written inside its block, so it does not wait for tasks
+from `Tasks.spawn`. Wait for those yourself, with [`fetch`](@ref) or [`waitall`](@ref).
+
+### Parallel loops
+
+[`Tasks.map`](@ref) computes `[f(x) for x in itr]` in parallel, [`Tasks.foreach`](@ref)
+calls `f(x)` for each element in parallel without collecting results, and
+[`Tasks.mapreduce`](@ref) combines the results with an associative operator. They are the
+function forms of [`Threads.@threads`](@ref) loops and comprehensions. By default, they
+split the elements into one contiguous chunk per available thread:
+
+```jldoctest
+julia> Tasks.map(x -> x^2, 1:5)
+5-element Vector{Int64}:
+  1
+  4
+  9
+ 16
+ 25
+```
+
+The calls can run at the same time. If they write to the same variable without
+synchronization, the result is a data race. The concept of a data race is elaborated on in
+["Communication and data races between threads"](@ref man-communication-and-data-races). For
+now, just know that a data race can give wrong results and dangerous errors. For example,
+this sum is wrong, and most likely different each time it runs:
+
+```julia-repl
+julia> function sum_bad(a)
+           s = 0
+           Tasks.foreach(a) do i
+               s += i
+           end
+           s
+       end
+sum_bad (generic function with 1 method)
+
+julia> sum_bad(1:1_000_000)
+70140554652
+```
+
+Instead, give each task its own accumulator and combine the per-task results at the end.
+`Tasks.mapreduce` does that:
+
+```jldoctest
+julia> sum_good(a) = Tasks.mapreduce(identity, +, a; init=0)
+sum_good (generic function with 1 method)
+
+julia> sum_good(1:1_000_000)
+500000500000
+
+julia> sum_good(Int[])
+0
+```
+
+Tasks can also update shared state safely with [locks](@ref man-using-locks) or
+[atomic operations](@ref man-atomic-operations).
+
+!!! warning
+    Do not keep per-thread state in an array indexed by [`Threads.threadid`](@ref), such as
+    `buffers[Threads.threadid()]`. Several tasks can run on the same thread one after another
+    and interleave at yield points, and a task can change thread when it yields. Also, thread
+    ids are not limited to `1:Threads.nthreads()` when Julia has interactive threads. Reduce
+    with `Tasks.mapreduce`, or give each task its own state with [`OncePerTask`](@ref).
+
+[`OncePerTask`](@ref) creates a value the first time it is called in each task, which suits
+scratch buffers. The values can't be collected afterwards, so use it for scratch space, not
+for results:
+
+```julia
+scratch = OncePerTask(() -> Vector{Float64}(undef, 1000))
+Tasks.foreach(inputs) do x
+    buf = scratch()  # this task's buffer
+    process!(buf, x)
+end
+```
+
+All three loop functions accept `ntasks` and `threadpool`. The default `ntasks` is
+[`Tasks.poolsize`](@ref), the number of threads that spawned tasks can run on. When some
+elements take much longer than others, the slowest chunk sets the run time, so pass a
+larger `ntasks` to spread the work more evenly at a higher cost per task. An iterable that
+is not an array is collected first, unless its length is unknown. Then `Tasks.foreach` has
+each task take the next element from a shared [`Channel`](@ref), which balances uneven work
+at a higher cost per element.
+
+### [Moving code from `Threads` to `Tasks`](@id man-tasks-migration)
+
+Nothing in `Threads` is deprecated, so existing code keeps working. These are the common
+patterns and their `Tasks` forms:
+
+| Instead of | Use |
+|:-----------|:----|
+| `Threads.@spawn expr` | `Tasks.@spawn expr` (the same macro) |
+| `@async expr` | `Tasks.@spawn expr`, unless the task must stay on the current thread |
+| `t = Task(f); t.sticky = false; schedule(t)` | `Tasks.spawn(f)` |
+| `Threads.@threads for x in xs ... end` | `Tasks.foreach(x -> ..., xs)` |
+| `Threads.@threads [f(x) for x in xs]` | `Tasks.map(f, xs)` |
+| per-thread accumulators, `acc[Threads.threadid()] += ...` | `Tasks.mapreduce(f, op, xs; init)` |
+| per-thread scratch buffers, `bufs[Threads.threadid()]` | [`OncePerTask`](@ref) |
+| `Threads.nthreads()` or `Threads.threadpoolsize()` to size work | `Tasks.poolsize()` |
+| `Threads.Condition` | `Tasks.Condition` (the same type) |
+
+Keep `Threads.@threads :static` for loops that need exactly one task per thread. Atomics,
+[`@threadcall`](@ref) and the thread ids themselves stay in `Threads`, since they are about
+threads rather than tasks.
+
 ## [Threadpools](@id man-threadpools)
 
 When a program's threads are busy with many tasks to run, tasks may experience
 delays which may negatively affect the responsiveness and interactivity of the
 program. To address this, you can specify that a task is interactive when you
-[`Threads.@spawn`](@ref) it:
+spawn it:
 
 ```julia
-using Base.Threads
-@spawn :interactive f()
+Tasks.spawn(f; threadpool=:interactive)
+Tasks.@spawn :interactive f()
 ```
 
 Interactive tasks should avoid performing high latency operations, and if they
@@ -163,128 +292,26 @@ Julia to choose a reasonable default.
 
 ## The `@threads` Macro
 
-Let's work a simple example using our native threads. Let us create an array of zeros:
-
-```jldoctest
-julia> a = zeros(10)
-10-element Vector{Float64}:
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
-```
-
-Let us operate on this array simultaneously using 4 threads. We'll have each thread write its
-thread ID into each location.
-
-Julia supports parallel loops using the [`Threads.@threads`](@ref) macro. This macro is affixed
-in front of a `for` loop to indicate to Julia that the loop is a multi-threaded region:
+[`Threads.@threads`](@ref) is a loop macro that predates [`Tasks.foreach`](@ref). It goes in
+front of a `for` loop or an array comprehension, splits the iterations into one chunk per
+thread of the `:default` threadpool, and waits for all of them:
 
 ```julia-repl
+julia> a = zeros(10);
+
 julia> Threads.@threads for i = 1:10
-           a[i] = Threads.threadid()
+           a[i] = i^2
        end
 ```
 
-The iteration space is split among the threads, after which each thread writes its thread ID
-to its assigned locations:
-
-```julia-repl
-julia> a
-10-element Vector{Float64}:
- 1.0
- 1.0
- 1.0
- 2.0
- 2.0
- 2.0
- 3.0
- 3.0
- 4.0
- 4.0
-```
+The default `:dynamic` schedule works like `Tasks.foreach` on an array, and the `:greedy`
+schedule like `Tasks.foreach` on an iterable of unknown length. The `:static` schedule
+pins one task to each thread. It exists for code written before Julia 1.3, cannot be nested,
+and should not be used in new code. The data-race rules described in
+[Parallel work with `Tasks`](@ref man-tasks-module) apply to the loop body in the same way.
 
 Note that [`Threads.@threads`](@ref) does not have an optional reduction parameter like [`@distributed`](@ref).
-
-### Using `@threads` without data-races
-
-The concept of a data-race is elaborated on in ["Communication and data races between threads"](@ref man-communication-and-data-races). For now, just know that a data race can result in incorrect results and dangerous errors.
-
-Let's say we want to make the function `sum_single` below multithreaded.
-```julia-repl
-julia> function sum_single(a)
-           s = 0
-           for i in a
-               s += i
-           end
-           s
-       end
-sum_single (generic function with 1 method)
-
-julia> sum_single(1:1_000_000)
-500000500000
-```
-
-Simply adding `@threads` exposes a data race with multiple threads reading and writing `s` at the same time.
-```julia-repl
-julia> function sum_multi_bad(a)
-           s = 0
-           Threads.@threads for i in a
-               s += i
-           end
-           s
-       end
-sum_multi_bad (generic function with 1 method)
-
-julia> sum_multi_bad(1:1_000_000)
-70140554652
-```
-
-Note that the result is not `500000500000` as it should be, and will most likely change each evaluation.
-
-To fix this, buffers that are specific to the task may be used to segment the sum into chunks that are race-free.
-Here `sum_single` is reused, with its own internal buffer `s`. The input vector `a` is split into at most `nthreads()`
-chunks for parallel work. We then use `Threads.@spawn` to create tasks that individually sum each chunk. Finally, we sum the results from each task using `sum_single` again:
-```julia-repl
-julia> function sum_multi_good(a)
-           chunks = Iterators.partition(a, cld(length(a), Threads.nthreads()))
-           tasks = map(chunks) do chunk
-               Threads.@spawn sum_single(chunk)
-           end
-           chunk_sums = fetch.(tasks)
-           return sum_single(chunk_sums)
-       end
-sum_multi_good (generic function with 1 method)
-
-julia> sum_multi_good(1:1_000_000)
-500000500000
-```
-
-When the return values of the tasks are not needed, the [`@sync`](@ref) macro is a convenient
-alternative to collecting the tasks and waiting on each of them: it waits until all tasks started
-by `Threads.@spawn` lexically inside its block have completed. If any of the tasks throw, the
-exceptions are collected and rethrown as a [`CompositeException`](@ref).
-
-```julia
-@sync for i in eachindex(results)
-    Threads.@spawn results[i] = compute(i)
-end
-```
-
-!!! note
-    Buffers should not be managed based on `threadid()` i.e. `buffers = zeros(Threads.nthreads())` because concurrent tasks
-    can yield, meaning multiple concurrent tasks may use the same buffer on a given thread, introducing risk of data races.
-    Further, when more than one thread is available tasks may change thread at yield points, which is known as
-    [task migration](@ref man-task-migration).
-
-Another option is the use of atomic operations on variables shared across tasks/threads, which may be more performant
-depending on the characteristics of the operations.
+Use [`Tasks.mapreduce`](@ref) instead, as shown in that section.
 
 ## [Communication and data-races between threads](@id man-communication-and-data-races)
 

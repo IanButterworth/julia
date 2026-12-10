@@ -229,7 +229,10 @@ function _test_threads()
     Threads.@threads :static for i in eachindex(w)
         w[i] = i^2
     end
-    println(Core.stdout, "threads: ", sum(v), " ", sum(w))
+    m = Tasks.map(i -> 3i, 1:16)
+    r = Tasks.mapreduce(i -> i^2, +, 1:16)
+    Tasks.foreach(i -> v[i] = i, eachindex(v))
+    println(Core.stdout, "threads: ", sum(v), " ", sum(w), " ", sum(m), " ", r)
 end
 
 function @main(args::Vector{String})::Cint

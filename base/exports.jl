@@ -47,6 +47,7 @@ export
     Libc,
     Docs,
     Threads,
+    Tasks,
     Iterators,
     Broadcast,
     MathConstants,

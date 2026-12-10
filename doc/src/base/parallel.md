@@ -1,5 +1,25 @@
 # Tasks
 
+## [The `Tasks` module](@id lib-tasks-module)
+
+[`Base.Tasks`](@ref) collects the task-level API in one place. Besides the functions below,
+it provides [`@sync`](@ref), [`wait`](@ref),
+[`fetch`](@ref), [`waitall`](@ref), [`waitany`](@ref), [`current_task`](@ref),
+[`Tasks.Condition`](@ref Threads.Condition), [`Event`](@ref Threads.Event),
+[`Channel`](@ref), [`Semaphore`](@ref Base.Semaphore), [`ReentrantLock`](@ref), [`@lock`](@ref) and
+[`OncePerTask`](@ref). See [Parallel work with `Tasks`](@ref man-tasks-module) in the manual.
+
+```@docs
+Base.Tasks.@spawn
+Base.Tasks.spawn
+Base.Tasks.foreach
+Base.Tasks.map
+Base.Tasks.mapreduce
+Base.Tasks.poolsize
+```
+
+## Task objects
+
 ```@docs
 Core.Task
 Base.@task
