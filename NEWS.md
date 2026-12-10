@@ -44,6 +44,15 @@ Command-line option changes
 Multi-threading changes
 -----------------------
 
+* The new `Base.Tasks` module holds the task-level concurrency API, with no access to thread
+  identity: `Tasks.spawn` (a function form of `@spawn` that also takes a stack size),
+  `Tasks.foreach`, `Tasks.map` and `Tasks.mapreduce` for parallel loops, and `Tasks.poolsize`
+  for sizing work, alongside the existing `@spawn`, `@sync`, `fetch`, `OncePerTask` and
+  synchronization types. Nothing in `Base.Threads` is removed or deprecated.
+* `Threads.foreach` (the same function as `Tasks.foreach`) now accepts arrays and any
+  iterable, not only a `Channel`, and takes a `threadpool` keyword. `Channel(f; threadpool=:samepool)`
+  is supported, and `Threads.maxthreadid` and `Threads.foreach` are now public.
+
 * `--threads=auto`, `--procs=auto`, `JULIA_NUM_THREADS=auto` and the default number of GC threads
   now honour `JULIA_CPU_THREADS`, matching `Sys.EFFECTIVE_CPU_THREADS` ([#64613]).
 * With `JULIA_EXCLUSIVE=1`, default-pool threads are pinned to the CPUs of the inherited affinity

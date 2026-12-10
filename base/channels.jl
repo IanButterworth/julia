@@ -75,8 +75,9 @@ in parallel, equivalent to creating a task via [`Threads.@spawn`](@ref).
 
 If `spawn=true` and the `threadpool` argument is not set, it defaults to `:default`.
 
-If the `threadpool` argument is set (to `:default` or `:interactive`), this implies
-that `spawn=true` and the new Task is spawned to the specified threadpool.
+If the `threadpool` argument is set (to `:default`, `:interactive`, or `:samepool` for the
+threadpool of the calling task), this implies that `spawn=true` and the new Task is spawned
+to the specified threadpool.
 
 Return a `Channel`.
 
@@ -124,6 +125,9 @@ true
 
 !!! compat "Julia 1.9"
     The `threadpool=` argument was added in Julia 1.9.
+
+!!! compat "Julia 1.15"
+    `threadpool=:samepool` requires Julia 1.15 or later.
 
 ```jldoctest
 julia> chnl = Channel{Char}(1, spawn=true) do ch
