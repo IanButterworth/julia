@@ -114,7 +114,7 @@ precompile(Base.record_compiletime_preference, (Base.UUID, String))
 
 # Threads.@threads
 # Not specialized on the loop body, so this one compile covers every `@threads` site
-precompile(Tuple{typeof(Base.Threads.threading_run), Any, Bool})
+precompile(Tuple{typeof(Base.Threads.threading_run), Any, Bool, Int, Symbol})
 
 # miscellaneous
 precompile(Tuple{typeof(Base.exit)})

@@ -3,7 +3,7 @@
 export threadid, nthreads, @threads, @spawn,
        threadpool, nthreadpools
 
-public Condition, threadpoolsize, ngcthreads
+public Condition, threadpoolsize, ngcthreads, maxthreadid, foreach
 
 """
     Threads.threadid([t::Task])::Int
@@ -31,7 +31,8 @@ julia> Threads.threadid(Threads.@spawn "foo")
 !!! note
     The thread that a task runs on may change if the task yields, which is known as [`Task Migration`](@ref man-task-migration).
     For this reason in most cases it is not safe to use `threadid([task])` to index into, say, a vector of buffers or stateful
-    objects.
+    objects. Map over chunks of the data with [`Tasks.map`](@ref), or keep per-task state with
+    [`OncePerTask`](@ref), instead.
 """
 threadid() = Int(ccall(:jl_threadid, Int16, ())+1)
 
@@ -52,6 +53,9 @@ maxthreadid() = Int(unsafe_load(cglobal(:jl_n_threads, Cint), :acquire))
 Get the current number of threads within the specified thread pool. The threads in `:interactive`
 have id numbers `1:nthreads(:interactive)`, and the threads in `:default` have id numbers in
 `nthreads(:interactive) .+ (1:nthreads(:default))`.
+
+To decide how many tasks to split work into, use [`Tasks.poolsize`](@ref), which also
+accounts for pools without threads.
 
 See also `BLAS.get_num_threads` and `BLAS.set_num_threads` in the [`LinearAlgebra`](@ref
 man-linalg) standard library, and `nprocs()` in the [`Distributed`](@ref man-distributed)
@@ -181,13 +185,13 @@ end
 # runner, where its type is known. The runner must stay out of line for that call to exist.
 @noinline _threads_call(tfun::_ThreadsFun, i::Int) = tfun.fun(i)
 
-@noinline Base.@nospecializeinfer function threading_run(@nospecialize(fun), static::Bool)
+@noinline Base.@nospecializeinfer function threading_run(@nospecialize(fun), static::Bool,
+                                                         n::Int, pool::Symbol)
     tfun = _ThreadsFun(fun)
     if static && ccall(:jl_in_threaded_region, Cint, ()) != 0
         error("`@threads :static` cannot be used concurrently or nested")
     end
     ccall(:jl_enter_threaded_region, Cvoid, ())
-    n = threadpoolsize()
     tid_offset = threadpoolsize(:interactive)
     tasks = Vector{Task}(undef, n)
     # The workers run in a new dynamic scope carrying the token of a fresh
@@ -204,10 +208,7 @@ end
                 if static
                     ccall(:jl_set_task_tid, Cint, (Any, Cint), t, tid_offset + i-1)
                 else
-                    # TODO: this should be the current pool (except interactive) if there
-                    # are ever more than two pools.
-                    _result = ccall(:jl_set_task_threadpoolid, Cint, (Any, Int8), t, _sym_to_tpid(:default))
-                    @assert _result == 1 "_result != 1"
+                    _spawn_set_thrpool(t, pool)
                 end
                 tasks[i] = t
                 schedule(t)
@@ -255,7 +256,7 @@ end
 # `--compile=min`, so a top-level `@threads` would otherwise make the interpreter
 # unusable for everything around it.
 function _threading_run_expr(schedule)
-    :(threading_run(threadsfor_fun, $(schedule === :static)))
+    :(threading_run(threadsfor_fun, $(schedule === :static), threadpoolsize(), :default))
 end
 
 function _threadsfor(iter, lbody, schedule)
@@ -426,11 +427,7 @@ end
 
 function greedy_func(itr, lidx, lbody)
     quote
-        let iter = $itr, c = Channel{eltype(iter)}(threadpoolsize(), spawn=true) do ch
-            for item in iter
-                put!(ch, item)
-            end
-        end
+        let iter = $itr, c = _greedy_channel(iter, threadpoolsize())
         function threadsfor_fun(tid)
             for item in c
                 local $(esc(lidx)) = item
@@ -457,11 +454,7 @@ function greedy_comprehension_expr(esc_range, lidx, body, condition, schedule, r
         let iter = $esc_range
             $(_comprehension_pred_expr(lidx, condition))
             local _ET = $ET_expr
-            local c = Channel{eltype(iter)}(threadpoolsize(), spawn=true) do ch
-                for item in iter
-                    put!(ch, item)
-                end
-            end
+            local c = _greedy_channel(iter, threadpoolsize())
             local result_channel = Channel{_ET}(Inf)
             local threadsfor_fun
             function threadsfor_fun(tid)
@@ -480,32 +473,26 @@ function greedy_comprehension_expr(esc_range, lidx, body, condition, schedule, r
     end
 end
 
+# Split the linear indices into contiguous runs of nearly equal length, one per task.
+# The first tasks each take one extra index until the remainder is used up.
+function _chunk_bounds(r, n::Int, tid::Int)
+    len, rem = divrem(length(r), n)
+    loop_first = firstindex(r) + (tid - 1) * len + min(tid - 1, rem)
+    return loop_first, loop_first + len - (tid > rem)
+end
+
 # Helper function to generate work distribution code
 function _work_distribution_code()
     quote
         r = items # Load into local variable
-        lenr = length(r)
-        # divide loop iterations among threads
-        len, rem = divrem(lenr, threadpoolsize())
-        # not enough iterations for all the threads?
-        if len == 0
-            if tid > rem
-                return
-            end
-            len, rem = 1, 0
-        end
-        # compute this thread's iterations
-        loop_first = firstindex(r) + ((tid-1) * len)
-        loop_last = loop_first + len - 1
-        # distribute remaining iterations evenly
-        if rem > 0
-            if tid <= rem
-                loop_first = loop_first + (tid-1)
-                loop_last = loop_last + tid
-            else
-                loop_first = loop_first + rem
-                loop_last = loop_last + rem
-            end
+        loop_first, loop_last = _chunk_bounds(r, threadpoolsize(), tid)
+    end
+end
+
+function _greedy_channel(iter, n::Int, pool::Symbol=:default)
+    return Channel{eltype(iter)}(n; threadpool=pool) do ch
+        for item in iter
+            put!(ch, item)
         end
     end
 end
@@ -823,104 +810,22 @@ macro threads(args...)
     end
 end
 
-function _spawn_set_thrpool(t::Task, tp::Symbol)
+# A pool with no threads falls back to `:default`, so that tasks never wait on a pool that
+# cannot run them.
+function _spawn_pool(tp::Symbol)
+    tp === :samepool && (tp = threadpool())
     tpid = _sym_to_tpid(tp)
     if tpid == -1 || _nthreads_in_pool(tpid) == 0
-        tpid = _sym_to_tpid(:default)
+        return :default
     end
-    _result = ccall(:jl_set_task_threadpoolid, Cint, (Any, Int8), t, tpid)
+    return tp
+end
+
+function _spawn_set_thrpool(t::Task, tp::Symbol)
+    _result = ccall(:jl_set_task_threadpoolid, Cint, (Any, Int8), t, _sym_to_tpid(_spawn_pool(tp)))
     @assert _result == 1 "_result != 1"
     nothing
 end
-
-"""
-    Threads.@spawn [:default|:interactive|:samepool] expr
-
-Create a [`Task`](@ref) and [`schedule`](@ref) it to run on any available
-thread in the specified threadpool: `:default`, `:interactive`, or `:samepool`
-to use the same as the caller. `:default` is used if unspecified. The task is
-allocated to a thread once one becomes available. To wait for the task to
-finish, call [`wait`](@ref) on the result of this macro, or call
-[`fetch`](@ref) to wait and then obtain its return value.
-
-Values can be interpolated into `@spawn` via `\$`, which copies the value
-directly into the constructed underlying closure. This allows you to insert
-the _value_ of a variable, isolating the asynchronous code from changes to
-the variable's value in the current task.
-
-!!! note
-    The thread that the task runs on may change if the task yields, therefore `threadid()` should not
-    be treated as constant for a task. See [`Task Migration`](@ref man-task-migration), and the broader
-    [multi-threading](@ref man-multithreading) manual for further important caveats.
-    See also the chapter on [threadpools](@ref man-threadpools).
-
-!!! compat "Julia 1.3"
-    This macro is available as of Julia 1.3.
-
-!!! compat "Julia 1.4"
-    Interpolating values via `\$` is available as of Julia 1.4.
-
-!!! compat "Julia 1.9"
-    A threadpool may be specified as of Julia 1.9.
-
-!!! compat "Julia 1.12"
-    The same threadpool may be specified as of Julia 1.12.
-
-# Examples
-```julia-repl
-julia> t() = println("Hello from ", Threads.threadid());
-
-julia> tasks = fetch.([Threads.@spawn t() for i in 1:4]);
-Hello from 1
-Hello from 1
-Hello from 3
-Hello from 4
-```
-"""
-macro spawn(args...)
-    tp = QuoteNode(:default)
-    na = length(args)
-    if na == 2
-        ttype, ex = args
-        if ttype isa QuoteNode
-            ttype = ttype.value
-            if !in(ttype, (:interactive, :default, :samepool))
-                throw(ArgumentError(LazyString("unsupported threadpool in @spawn: ", ttype)))
-            end
-            tp = QuoteNode(ttype)
-        else
-            tp = ttype
-        end
-    elseif na == 1
-        ex = args[1]
-    else
-        throw(ArgumentError("wrong number of arguments in @spawn"))
-    end
-
-    letargs = Base._lift_one_interp!(ex)
-
-    thunk = Base.replace_linenums!(:(()->($(esc(ex)))), __source__)
-    var = esc(Base.sync_varname)
-    quote
-        let $(letargs...)
-            local task = Task($thunk)
-            task.sticky = false
-            local tp = $(esc(tp))
-            if tp == :samepool
-                tp = Threads.threadpool()
-            end
-            _spawn_set_thrpool(task, tp)
-            if $(Expr(:islocal, var))
-                put!($var, task)
-            end
-            schedule(task)
-            task
-        end
-    end
-end
-
-# This is a stub that can be overloaded for downstream structures like `Channel`
-function foreach end
 
 # Scheduling traits that can be employed for downstream overloads
 abstract type AbstractSchedule end

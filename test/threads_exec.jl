@@ -157,6 +157,18 @@ end
     if threadpoolsize(:interactive) > 0
         @test fetch(Threads.@spawn :interactive threadpool()) == :interactive
     end
+
+    @test fetch(Tasks.spawn(threadpool)) == :default
+    @test fetch(Tasks.spawn(threadpool; threadpool=:samepool)) == threadpool()
+    @test take!(Channel(ch -> put!(ch, threadpool()); threadpool=:samepool)) == threadpool()
+    @test fetch(Tasks.spawn(threadpool; reserved_stack=1 << 20)) == :default
+    # an empty pool falls back to `:default`, and `poolsize` reports where tasks will run
+    expected = threadpoolsize(:interactive) > 0 ? :interactive : :default
+    @test fetch(Tasks.spawn(threadpool; threadpool=:interactive)) == expected
+    @test Tasks.poolsize(:interactive) == threadpoolsize(expected)
+    @test_throws ArgumentError Tasks.spawn(() -> 1; threadpool=:foreign)
+    @test_throws ArgumentError Tasks.spawn(() -> 1; reserved_stack=-1)
+    @test_throws ArgumentError Tasks.poolsize(:foreign)
 end
 
 let a = zeros(Int, 2 * threadpoolsize(:default))
@@ -1174,6 +1186,68 @@ end
         Threads.foreach(x -> put!(ys, x), inner)
     end
     @test sort!(collect(ys)) == 1:3
+end
+
+@testset "Tasks.foreach, Tasks.map and Tasks.mapreduce" begin
+    A = reshape(1:35, 5, 7)
+    odds = (i for i in 1:100 if isodd(i))
+    for ntasks in (1, 3, 100)
+        @test Tasks.map(x -> 2x, A; ntasks) == 2A
+        @test Tasks.mapreduce(x -> 2x, +, A; ntasks) == 2sum(A)
+        @test Tasks.mapreduce(string, *, 1:12; ntasks) == join(1:12)
+        seen = zeros(Int, size(A))
+        Tasks.foreach(i -> seen[i] += 1, CartesianIndices(A); ntasks)
+        @test all(==(1), seen)
+        # sized iterables are collected; others are shared through a channel
+        seen = zeros(Int, length(A))
+        Tasks.foreach(((i, x),) -> seen[i] += x, enumerate(A); ntasks)
+        @test seen == vec(A)
+        acc = Threads.Atomic{Int}(0)
+        Tasks.foreach(x -> Threads.atomic_add!(acc, x), odds; ntasks)
+        @test acc[] == 2500
+    end
+    # the result matches the comprehension, including its element type and shape
+    for (f, xs) in ((x -> x > 2 ? 1.0 : 1, 1:4), (identity, Any[1, 2]), (string, 1:0),
+                    (identity, falses(3)), (x -> x, Int[]), (x -> 2x, odds),
+                    (x -> x + 1, (1, 2.0)), (uppercase, "abc"), (x -> x, 3),
+                    (x -> x, (i + j for i in 1:2, j in 1:3)))
+        r = Tasks.map(f, xs; ntasks=2)
+        c = [f(x) for x in xs]
+        @test r == c && typeof(r) === typeof(c)
+    end
+    @test Tasks.mapreduce(identity, max, Int[]; init=0) === 0
+    @test Tasks.mapreduce(identity, +, Int[]) === 0
+    @test_throws ArgumentError Tasks.mapreduce(identity, max, Int[])
+    @test Tasks.mapreduce(x -> x^2, +, odds; init=0) == sum(x -> x^2, odds)
+    # as many tasks as requested, but never more than there are elements
+    for (n, ntasks) in ((101, 100), (7, 100), (10, 3))
+        tasks = Tasks.map(_ -> current_task(), 1:n; ntasks)
+        @test length(unique(objectid, tasks)) == min(n, ntasks)
+    end
+    # nesting
+    @test Tasks.map(i -> sum(Tasks.map(j -> i * j, 1:10)), 1:10) == [55i for i in 1:10]
+
+    @test Tasks.foreach(identity, 1:0) === nothing
+    @test Tasks.foreach(identity, ()) === nothing
+    @test_throws CompositeException Tasks.map(x -> x == 3 ? error("boom") : x, 1:10; ntasks=2)
+    @test_throws CompositeException Tasks.foreach(x -> x == 3 && error("boom"), 1:10)
+    @test_throws CompositeException Tasks.foreach(x -> x == 3 && error("boom"), odds)
+    @test_throws CompositeException Tasks.mapreduce(x -> x == 3 ? error("boom") : x, +, 1:10)
+    @test_throws CompositeException Tasks.foreach(identity, Iterators.filter(i -> i == 5 ? error("iter") : true, 1:10))
+    @test_throws ArgumentError Threads.foreach(identity, Channel(0); threadpool=:foreign)
+    @test_throws ArgumentError Tasks.map(identity, 1:3; ntasks=0)
+    @test_throws ArgumentError Tasks.foreach(identity, 1:3; threadpool=:foreign)
+
+    expected = threadpoolsize(:interactive) > 0 ? :interactive : :default
+    @test all(==(:default), Tasks.map(_ -> threadpool(), 1:8))
+    @test all(==(expected), Tasks.map(_ -> threadpool(), 1:8; threadpool=:interactive))
+    pools = Channel{Symbol}(Inf)
+    Tasks.foreach(_ -> put!(pools, threadpool()), odds; threadpool=:interactive)
+    ch = Channel(c -> foreach(i -> put!(c, i), 1:5))
+    Tasks.foreach(_ -> put!(pools, threadpool()), ch; threadpool=:interactive)
+    close(pools)
+    seen_pools = collect(pools)
+    @test length(seen_pools) == 55 && all(==(expected), seen_pools)
 end
 
 # reproducible multi-threaded rand()

@@ -1,9 +1,12 @@
 # [Multi-Threading](@id lib-multithreading)
 
+`Base.Threads` is the thread layer: thread ids, threadpool layout, atomics and spin locks.
+For starting tasks and running parallel loops, see [the `Tasks` module](@ref lib-tasks-module).
+`Threads.@spawn` and `Threads.foreach` are the same as [`Tasks.@spawn`](@ref) and
+[`Tasks.foreach`](@ref).
+
 ```@docs
 Base.Threads.@threads
-Base.Threads.foreach
-Base.Threads.@spawn
 Base.Threads.threadid
 Base.Threads.maxthreadid
 Base.Threads.nthreads

@@ -126,6 +126,8 @@ include("linked_list.jl")
 include("park.jl")
 include("condition.jl")
 include("threads.jl")
+include("tasks.jl")
+Core.eval(Threads, :(using ..Tasks: @spawn, foreach))
 include("lock.jl")
 
 # strings & printing
@@ -195,7 +197,7 @@ Core.eval(Threads, :(include("atomics.jl")))
 include("channels.jl")
 include("partr.jl")
 include("task.jl")
-include("threads_overloads.jl")
+Core.eval(Tasks, :(include("tasks_loops.jl")))
 include("weakdict.jl")
 
 # ScopedValues

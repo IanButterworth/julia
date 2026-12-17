@@ -136,6 +136,7 @@ Base.Libc
 Base.Meta
 Base.StackTraces
 Base.Sys
+Base.Tasks
 Base.Threads
 Base.GC
 ```
