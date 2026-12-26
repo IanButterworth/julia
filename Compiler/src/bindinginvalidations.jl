@@ -96,6 +96,11 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
     gr = b.globalref
     queued_bindings = Tuple{Core.Binding, Core.BindingPartition, Core.BindingPartition}[]    # defer handling these to keep the logging coherent
 
+    if invalidated_bpart.min_world > new_max_world
+        # created by another change in the same world, so it was never visible
+        invalidated_bpart = lookup_binding_partition(new_max_world, b)
+    end
+
     if new_bpart !== invalidated_bpart && is_some_explicit_imported(binding_kind(new_bpart))
         # The source of a new import may itself have been found in `b` through `using`. Neither
         # provides a value for the other, so resolve the source again before checking what `b` is now.
@@ -191,7 +196,6 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                     # world, or a resolution materialized it just now and nothing compiled depends on it yet.
                     # Unless this change affects it as well, there is nothing left to do here.
                     new_bpart === latest_bpart && continue
-                    latest_bpart = lookup_binding_partition(new_max_world, user_binding)
                 end
                 if need_to_invalidate_code || new_bpart !== latest_bpart
                     push!(queued_bindings, (convert(Core.Binding, user_binding), latest_bpart, new_bpart))
