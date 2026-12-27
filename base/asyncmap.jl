@@ -312,8 +312,8 @@ mutable struct AsyncGenerator
     collector::AsyncCollector
 end
 
-function AsyncGenerator(f, c...; ntasks=0)
-    AsyncGenerator(AsyncCollector(f, Dict{Int,Any}(), c...; ntasks=ntasks))
+function AsyncGenerator(f, c...; ntasks=0, batch_size=nothing)
+    AsyncGenerator(AsyncCollector(f, Dict{Int,Any}(), c...; ntasks=ntasks, batch_size=batch_size))
 end
 
 mutable struct AsyncGeneratorState
