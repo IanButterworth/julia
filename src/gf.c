@@ -2437,8 +2437,9 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
     size_t k;
     for (k = 0; k < n; k++) {
         jl_method_t *m2 = d[k];
-        // see if m2 also fully covered this intersection
-        if (m == m2 || !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
+        // see if m2 also fully covered this intersection, and m was not already dominant over it
+        if (m == m2 || method_morespecific_recorded(m, m2) ||
+            !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
             continue;
         if (morespec[k])
             // not actually shadowing this--m2 will still be better
@@ -2446,9 +2447,8 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
         // if type is not more specific than m (thus now dominating it)
         // then there is a new ambiguity here,
         // since m2 was also a previous match over isect,
-        // see if m was previously dominant over all m2
-        // or if this was already ambiguous before
-        if (ambig && !jl_type_morespecific(m->sig, m2->sig)) {
+        // see if this was already ambiguous before
+        if (ambig) {
             // m and m2 were previously ambiguous over the full intersection of mi with type, and will still be ambiguous with addition of type
             return 0;
         }
